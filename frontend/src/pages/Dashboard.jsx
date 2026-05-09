@@ -2,12 +2,15 @@ import React, { useEffect, useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../supabaseClient';
 import Peer from 'simple-peer';
+import { importPublicKey, deriveSharedSecret, encryptMessage, decryptMessage } from '../crypto';
 
-export default function Dashboard({ session }) {
+export default function Dashboard({ session, privKey }) {
   const [loading, setLoading] = useState(false);
   const [users, setUsers] = useState([]);
   const [selectedUser, setSelectedUser] = useState(null);
+  const [sharedSecret, setSharedSecret] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [decryptedMessages, setDecryptedMessages] = useState([]);
   const [messageText, setMessageText] = useState("");
   const [showEmojis, setShowEmojis] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
@@ -19,19 +22,24 @@ export default function Dashboard({ session }) {
   const ws = useRef(null);
   const navigate = useNavigate();
 
-  // WebRTC States
+  // --- WebRTC State Variables ---
   const [stream, setStream] = useState(null);
   const [receivingCall, setReceivingCall] = useState(false);
   const [callerInfo, setCallerInfo] = useState(null); // { caller_id, signal }
   const [callAccepted, setCallAccepted] = useState(false);
+  
+  // Voice call network metrics
   const [metrics, setMetrics] = useState({ latency: 0, jitter: 0, packetLoss: 0 });
   
+  // DOM Refs for audio playback and peer connection
   const myAudio = useRef();
   const remoteAudio = useRef();
   const connectionRef = useRef();
 
+  // --- Step 1: Initial Setup ---
+  // Request microphone permissions and initialize websocket configuration.
   useEffect(() => {
-    // Get Local Audio
+    // Attempt to access user microphone
     navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then((currentStream) => {
       setStream(currentStream);
       if (myAudio.current) myAudio.current.srcObject = currentStream;
@@ -39,13 +47,14 @@ export default function Dashboard({ session }) {
 
     let reconnectTimeout = null;
 
+    // Connect to the Python FastAPI Socket
     const connectWebSocket = () => {
       if (!session?.user || !session?.access_token) return;
       
       ws.current = new WebSocket(`ws://localhost:8000/ws/${session.user.id}?token=${session.access_token}`);
       
       ws.current.onopen = () => {
-        console.log("WebSocket connected");
+        console.log("WebSocket connection established successfully");
         fetchUsers();
       };
       
@@ -54,7 +63,11 @@ export default function Dashboard({ session }) {
             const data = JSON.parse(event.data);
             
             if (data.type === 'chat') {
-                setMessages((prev) => [...prev, data]);
+                // Deduplicate: don't add message if one with same id already exists in state
+                setMessages((prev) => {
+                  if (data.id && prev.some(m => m.id === data.id)) return prev;
+                  return [...prev, data];
+                });
             } else if (data.type === 'offer') {
                 setReceivingCall(true);
                 setCallerInfo({ caller_id: data.sender_id, signal: data.signal });
@@ -69,6 +82,8 @@ export default function Dashboard({ session }) {
                 }
             } else if (data.type === 'call-rejected' || data.type === 'end-call') {
                 endCall(false);
+            } else if (data.type === 'delete') {
+                setMessages(prev => prev.filter(m => m.id !== data.message_id));
             }
         } catch (e) {
             console.error("Invalid WS message:", e);
@@ -85,13 +100,16 @@ export default function Dashboard({ session }) {
       };
     };
 
+    // Setup operations on mount
     if (session?.user && session?.access_token) {
       (async () => {
         try {
             await supabase.from('users').upsert([
                 { id: session.user.id, email: session.user.email, status: 'online' }
             ]);
-        } catch(e) {}
+        } catch(err) {
+            console.error("Failed to set initial online status:", err);
+        }
       })();
       fetchUsers();
       fetchAllHistory();
@@ -111,13 +129,15 @@ export default function Dashboard({ session }) {
 
   const fetchUsers = async () => {
     try {
-      const { data, error } = await supabase.from('users').select('*').neq('id', session?.user?.id);
+      const { data } = await supabase.from('users').select('*').neq('id', session?.user?.id);
       if (data) {
         setUsers(data);
+        return data; // Return fresh data so callers can use it immediately without waiting for state
       }
     } catch (e) {
       console.error(e);
     }
+    return [];
   };
 
   const fetchAllHistory = async () => {
@@ -194,34 +214,150 @@ export default function Dashboard({ session }) {
     return () => clearInterval(interval);
   }, [callAccepted, session]);
 
+  // Handle user logout and clear presence status
   const handleSignOut = async () => {
     setLoading(true);
     if (session?.user) {
       try {
         await supabase.from('users').update({ status: 'offline' }).eq('id', session.user.id);
-      } catch (e) {}
+      } catch (err) {
+        console.error("Error setting offline status on logout");
+      }
     }
     await supabase.auth.signOut();
     navigate('/login');
   };
 
+  // --- Step 2: E2E Key Setup ---
+  // Automatically derive a secure shared secret when we click on a user.
+  // Re-runs when privKey arrives (async from App.jsx) or when we switch the selected user.
+  useEffect(() => {
+    (async () => {
+      setSharedSecret(null);
+      if (!privKey || !selectedUser) return; // Wait until App.jsx finishes key generation
+
+      // Fetch fresh user list DIRECTLY — we can't rely on `selectedUser` from closed-over state
+      // because React state updates are async. We use the returned data instead.
+      const freshUsers = await fetchUsers();
+      const freshSelectedUser = freshUsers.find(u => u.id === selectedUser.id);
+
+      if (!freshSelectedUser) {
+        console.warn("Selected user not found in fresh fetch.");
+        return;
+      }
+
+      if (!freshSelectedUser.public_key) {
+        // The other user hasn't logged in since E2E was added — their key doesn't exist yet
+        console.warn("Other user has no public_key yet. They need to log out and back in.");
+        return;
+      }
+
+      try {
+        const theirPubKey = await importPublicKey(freshSelectedUser.public_key);
+        const secret = await deriveSharedSecret(privKey, theirPubKey);
+        setSharedSecret(secret);
+      } catch (e) {
+        console.error("Failed to derive shared secret.", e);
+      }
+    })();
+  }, [selectedUser, privKey]);
+
+  // --- Step 3: Decrypting History ---
+  // Watches the encrypted history and dynamically decrypts items using AES-GCM
+  useEffect(() => {
+    (async () => {
+      if (!selectedUser) {
+        setDecryptedMessages([]);
+        return;
+      }
+      
+      // Keep only the messages exchanged between current user and selected user
+      const filtered = messages.filter(
+        (m) => (m.sender_id === session?.user?.id && m.receiver_id === selectedUser.id) || 
+               (m.sender_id === selectedUser.id && m.receiver_id === session?.user?.id)
+      );
+
+      const decrypted = [];
+      for (const msg of filtered) {
+        const decMsg = { ...msg };
+        if (sharedSecret) {
+            decMsg.message = await decryptMessage(sharedSecret, msg.message);
+        }
+        decrypted.push(decMsg);
+      }
+      setDecryptedMessages(decrypted);
+    })();
+  }, [messages, selectedUser, sharedSecret, session?.user?.id]);
+
+  // --- Step 4: Encrypt & Send Messages ---
   const handleSendMessage = async (e) => {
     e.preventDefault();
     if (!messageText.trim() || !selectedUser || !ws.current) return;
     
+    if (!sharedSecret) {
+      alert("Cannot send. Please ask the other user to Sign Out then Sign In again to generate their encryption keys.");
+      return;
+    }
+
+    // Encrypt the outgoing text message (returns a Base64 iv:ciphertext payload)
+    const ciphertext = await encryptMessage(sharedSecret, messageText);
+
+    // Generate a UUID locally so we can send via WebSocket IMMEDIATELY (no waiting for DB)
+    const msgId = crypto.randomUUID();
+
+    // Send via WebSocket first — this makes the message appear instantly on both screens
     ws.current.send(JSON.stringify({
       type: "chat",
+      id: msgId,
       receiver_id: selectedUser.id,
-      message: messageText
+      message: ciphertext,
+      sender_id: session.user.id
     }));
 
-    await supabase.from('messages').insert({
+    // Insert to Supabase in the background using the same UUID
+    supabase.from('messages').insert({
+      id: msgId,
       sender_id: session.user.id,
       receiver_id: selectedUser.id,
-      message: messageText
+      message: ciphertext
+    }).then(({ error }) => {
+      if (error) console.error("Failed to persist message to database:", error);
     });
     
     setMessageText("");
+  };
+
+  // --- Step 4.5: Delete Messages ---
+  const handleDeleteMessage = async (msgId, rawMessageContent) => {
+    if (!window.confirm("Delete this message for everyone?")) return;
+
+    try {
+      // 1. Delete from Supabase Database
+      const { error } = await supabase.from('messages').delete().eq('id', msgId);
+      if (error) {
+        alert("Failed to delete message. Ensure you have run the delete SQL policy.");
+        return;
+      }
+
+      // 2. If it's a media file, try to delete it from Storage to save space
+      if (rawMessageContent.startsWith('[IMAGE]') || rawMessageContent.startsWith('[AUDIO]')) {
+         const url = rawMessageContent.substring(7);
+         const fileName = url.split('/').pop();
+         await supabase.storage.from('chat_media').remove([fileName]);
+      }
+
+      // 3. Remove it immediately from our own screen
+      setMessages(prev => prev.filter(m => m.id !== msgId));
+      
+      // 4. Tell the other person's browser to delete it via WebSocket
+      ws.current.send(JSON.stringify({
+        type: "delete",
+        receiver_id: selectedUser.id,
+        message_id: msgId
+      }));
+    } catch (err) {
+      console.error(err);
+    }
   };
 
   const handleImageUpload = async (e) => {
@@ -294,10 +430,11 @@ export default function Dashboard({ session }) {
     }
   };
 
-  // WebRTC Actions
+  // --- Step 5: WebRTC Voice Calling Setup ---
   const callUser = (id) => {
     if (!stream) return alert("Microphone access required.");
     
+    // Create new simple-peer initiating the connection
     const peer = new Peer({
       initiator: true,
       trickle: true,
@@ -370,10 +507,7 @@ export default function Dashboard({ session }) {
   };
 
 
-  const filteredMessages = messages.filter(
-    (m) => (m.sender_id === session?.user?.id && m.receiver_id === selectedUser?.id) || 
-           (m.sender_id === selectedUser?.id && m.receiver_id === session?.user?.id)
-  );
+  // `filteredMessages` was replaced by state `decryptedMessages`
 
   return (
     <div className="dashboard-container" style={{ display: 'flex', height: '100vh', padding: 0, maxWidth: '100vw', margin: 0 }}>
@@ -470,32 +604,83 @@ export default function Dashboard({ session }) {
               </div>
             </div>
             
-            {/* Messages */}
             <div style={{ flex: 1, overflowY: 'auto', padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              {filteredMessages.map((msg, idx) => {
+              {decryptedMessages.map((msg, idx) => {
                 const isMine = msg.sender_id === session.user.id;
                 
                 let content = msg.message;
                 if (content.startsWith('[IMAGE]')) {
                    const url = content.substring(7);
-                   content = <img src={url} alt="attachment" style={{ maxWidth: '100%', borderRadius: '0.5rem', maxHeight: '250px' }} />;
+                   // Download handler: fetches the image as a blob and triggers a real file download
+                   const handleDownload = async () => {
+                     try {
+                       const res = await fetch(url);
+                       const blob = await res.blob();
+                       const blobUrl = URL.createObjectURL(blob);
+                       const link = document.createElement('a');
+                       link.href = blobUrl;
+                       link.download = url.split('/').pop() || 'image';
+                       document.body.appendChild(link);
+                       link.click();
+                       document.body.removeChild(link);
+                       URL.revokeObjectURL(blobUrl);
+                     } catch (err) {
+                       console.error('Download failed:', err);
+                     }
+                   };
+                   content = (
+                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                       <img src={url} alt="attachment" style={{ maxWidth: '100%', borderRadius: '0.5rem', maxHeight: '250px' }} />
+                       <button 
+                         onClick={handleDownload}
+                         style={{ fontSize: '0.75rem', color: '#60a5fa', background: 'none', border: 'none', cursor: 'pointer', textAlign: 'left', padding: 0 }}
+                       >
+                         ⬇️ Download Image
+                       </button>
+                     </div>
+                   );
                 } else if (content.startsWith('[AUDIO]')) {
                    const url = content.substring(7);
                    content = <audio src={url} controls style={{ maxWidth: '200px' }} />;
                 }
 
                 return (
-                  <div key={idx} style={{ alignSelf: isMine ? 'flex-end' : 'flex-start', maxWidth: '70%' }}>
+                  <div key={idx} style={{ 
+                      alignSelf: isMine ? 'flex-end' : 'flex-start', 
+                      maxWidth: '70%',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: isMine ? 'flex-end' : 'flex-start',
+                      gap: '0.25rem'
+                  }}>
                     <div style={{
                       backgroundColor: isMine ? 'var(--primary-color)' : 'var(--surface-color)',
                       padding: '0.75rem 1rem',
                       borderRadius: isMine ? '1rem 1rem 0 1rem' : '1rem 1rem 1rem 0',
                       border: isMine ? 'none' : '1px solid rgba(255,255,255,0.1)',
                       color: isMine ? 'white' : 'var(--text-color)',
-                      wordBreak: 'break-word'
+                      wordBreak: 'break-word',
+                      position: 'relative'
                     }}>
                       {content}
                     </div>
+                    {isMine && (
+                       <button 
+                         onClick={() => handleDeleteMessage(msg.id, msg.message)}
+                         style={{ 
+                            background: 'transparent', 
+                            border: 'none', 
+                            color: '#ef4444', 
+                            fontSize: '0.75rem', 
+                            cursor: 'pointer',
+                            padding: '0 0.5rem',
+                            opacity: 0.8
+                         }}
+                         title="Delete for everyone"
+                       >
+                         🗑️ Delete
+                       </button>
+                    )}
                   </div>
                 );
               })}
@@ -504,6 +689,22 @@ export default function Dashboard({ session }) {
             {/* Input area */}
             <div style={{ padding: '1.5rem', borderTop: '1px solid rgba(255,255,255,0.1)', backgroundColor: 'var(--surface-color)' }}>
               
+              {/* Encryption status warning — shown when keys are not ready */}
+              {!sharedSecret && (
+                <div style={{
+                  padding: '0.5rem 1rem',
+                  marginBottom: '0.75rem',
+                  borderRadius: '0.5rem',
+                  backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                  border: '1px solid rgba(239, 68, 68, 0.3)',
+                  fontSize: '0.8rem',
+                  color: '#fca5a5'
+                }}>
+                  ⚠️ <strong>Encryption not ready.</strong> Run this SQL in Supabase then both users <strong>Sign Out → Sign In</strong>:<br/>
+                  <code style={{ fontSize: '0.75rem', color: '#f87171' }}>ALTER TABLE public.users ADD COLUMN IF NOT EXISTS public_key text;</code>
+                </div>
+              )}
+
               {showEmojis && (
                 <div style={{ padding: '0.5rem', display: 'flex', gap: '0.5rem', backgroundColor: 'rgba(0,0,0,0.2)', borderRadius: '0.5rem', marginBottom: '0.5rem', overflowX: 'auto' }}>
                   {EMOJIS.map(e => (

@@ -4,6 +4,7 @@
 CREATE TABLE public.users (
   id uuid references auth.users on delete cascade not null primary key,
   email text not null,
+  public_key text,
   status text check (status in ('online', 'offline')) default 'offline',
   created_at timestamp with time zone default timezone('utc'::text, now()) not null
 );
@@ -43,6 +44,10 @@ CREATE POLICY "Users can insert their own messages."
 CREATE POLICY "Users can read messages they sent or received."
   ON public.messages FOR SELECT
   USING (auth.uid() = sender_id OR auth.uid() = receiver_id);
+
+CREATE POLICY "Users can delete their own messages."
+  ON public.messages FOR DELETE
+  USING (auth.uid() = sender_id);
 
 -- Create metrics table
 CREATE TABLE public.metrics (

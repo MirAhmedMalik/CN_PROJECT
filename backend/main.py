@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
+# Extract Supabase configuration securely from environment
 url: str = os.getenv("SUPABASE_URL", "")
 key: str = os.getenv("SUPABASE_KEY", "")
 
@@ -26,8 +27,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# --- Connection Manager ---
+# Responsible for tracking active WebSocket connections and routing real-time messages.
 class ConnectionManager:
     def __init__(self):
+        # A dictionary mapping user_ids to their active WebSocket connection
         self.active_connections: Dict[str, WebSocket] = {}
 
     async def connect(self, websocket: WebSocket, user_id: str):
@@ -49,7 +53,8 @@ if url and key:
 else:
     supabase = None
 
-# Security scheme
+# --- Authentication Middleware ---
+# Validates JWT tokens against Supabase's Auth API.
 security = HTTPBearer()
 
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
@@ -96,11 +101,17 @@ def update_user_status(user_id: str, is_online: bool, current_user = Depends(get
 
 @app.websocket("/ws/{user_id}")
 async def websocket_endpoint(websocket: WebSocket, user_id: str, token: str = Query(...)):
+    """
+    Core WebSocket Endpoint.
+    Handles real-time chat, WebRTC signaling (offers, answers, ICE candidates),
+    and manages the user's online presence.
+    """
     await websocket.accept()
     if not supabase:
         await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
         return
         
+    # Manual JWT extraction and verification for WebSocket token payload
     try:
         payload_b64 = token.split(".")[1]
         padded = payload_b64 + "=" * ((4 - len(payload_b64) % 4) % 4)
@@ -114,11 +125,13 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str, token: str = Qu
         return
 
     await manager.connect(websocket, user_id)
+    
+    # Mark user as online upon successful WebSocket connection
     if supabase:
         try:
             supabase.table("users").update({"status": "online"}).eq("id", user_id).execute()
-        except Exception:
-            pass
+        except Exception as err:
+            print(f"Failed to update online status: {err}")
         
     try:
         while True:
@@ -129,25 +142,30 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str, token: str = Qu
             if receiver_id:
                 if msg_type == "chat":
                     message_text = data.get("message")
-                    if message_text and supabase:
-                        try:
-                            supabase.table("messages").insert({
-                                "sender_id": user_id,
-                                "receiver_id": receiver_id,
-                                "message": message_text
-                            }).execute()
-                        except Exception:
-                            pass
-                    
+                    message_id = data.get("id")  # The UUID that the frontend already saved to Supabase
+
+                    # Broadcast the chat message to the recipient (frontend handles Supabase insert now)
                     payload = json.dumps({
                         "type": "chat",
-                        "sender_id": user_id,
+                        "id": message_id,
+                        "sender_id": data.get("sender_id", user_id),
                         "receiver_id": receiver_id,
                         "message": message_text
                     })
                     if receiver_id != user_id:
                         await manager.send_personal_message(payload, receiver_id)
+                    # Echo back to sender so their message appears instantly on screen
                     await manager.send_personal_message(payload, user_id)
+                elif msg_type == "delete":
+                    message_id = data.get("message_id")
+                    payload = json.dumps({
+                        "type": "delete",
+                        "message_id": message_id,
+                        "sender_id": user_id
+                    })
+                    # Forward the deletion signal to the recipient
+                    if receiver_id != user_id:
+                        await manager.send_personal_message(payload, receiver_id)
                 else:
                     # WebRTC signaling payload
                     data["sender_id"] = user_id
@@ -155,12 +173,13 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str, token: str = Qu
                     await manager.send_personal_message(payload, receiver_id)
                 
     except WebSocketDisconnect:
+        # Handle disconnection: remove from manager and set status to offline
         manager.disconnect(user_id)
         if supabase:
             try:
                 supabase.table("users").update({"status": "offline"}).eq("id", user_id).execute()
-            except Exception:
-                pass
+            except Exception as err:
+                print(f"Failed to update offline status: {err}")
 
 if __name__ == "__main__":
     import uvicorn
